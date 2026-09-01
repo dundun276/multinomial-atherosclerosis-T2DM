@@ -14,7 +14,7 @@
 #   Comprehensive performance metrics integration
 #
 # Three analysis logics (swap function calls as needed):
-#   Logic 1: Fixed 6-var model, re-impute+refit only      B=1000 (main text)
+#   Logic 1: Fixed 6-var model, re-impute+refit only      B=1000
 #   Logic 2: Full pipeline (selection + fit), pilot test   B=50
 #   Logic 3: Full pipeline (selection + fit), final        B=1000
 #
