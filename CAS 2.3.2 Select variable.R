@@ -12,7 +12,7 @@
 #   Clinical relevance consideration through effect size thresholds
 #
 # Selection criteria:
-#   Univariate: p < 0.05, significant in ¡Ý3/5 imputations
+#   Univariate: p < 0.05, significant in 3/5 imputations
 #   Multivariate: Top 6 variables based on combined selection frequency  
 #   Final selection: Variables with frequency ¡Ý 0.5 considered clinically relevant
 # ==============================================================================
