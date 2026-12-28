@@ -2,8 +2,8 @@
 # Data imputation
 # ==============================================================================
 # Methodology: Two-stage variable selection approach
-#   Step 1: Multiple imputation + Univariate screening (30 ¡ú 12-15 features)
-#   Step 2: LASSO regression + Stepwise selection (15 ¡ú 6 features)
+#   Step 1: Multiple imputation + Univariate screening (30 Â¡Ãº 12-15 features)
+#   Step 2: LASSO regression + Stepwise selection (15 Â¡Ãº 6 features)
 #
 # Key features:
 #   Robust handling of missing data through multiple imputation
@@ -12,14 +12,9 @@
 #   Clinical relevance consideration through effect size thresholds
 #
 # Selection criteria:
-#   Univariate: p < 0.05, significant in ¡Ý3/5 imputations
+#   Univariate: p < 0.05, significant in Â¡Ã3/5 imputations
 #   Multivariate: Top 6 variables based on combined selection frequency  
-#   Final selection: Variables with frequency ¡Ý 0.5 considered clinically relevant
-# 
-# Actual selection results (based on stability analysis):
-#   Age, Hypertension, CEA, Smoking: Perfect stability (1.0)
-#   GFR: High stability (0.6)  
-#   NEU: Moderate stability (0.5) - included for clinical relevance
+#   Final selection: Variables with frequency Â¡Ã 0.5 considered clinically relevant
 # ==============================================================================
 ### Load data
 CAS_clean <- CAS_complete_data[,c(6, 10:39)]
@@ -37,7 +32,7 @@ preprocess_data <- function(data) {
   data$Outcome <- as.factor(data$Outcome)
   
   ## Basic information
-  cat("Data dimensions:", nrow(data), "¡Á", ncol(data), "\n")
+  cat("Data dimensions:", nrow(data), "Â¡Ã", ncol(data), "\n")
   cat("Original distribution of the outcome variable:\n")
   print(table(data$Outcome, useNA = "always"))
   
@@ -68,11 +63,11 @@ library(pROC)   # version 1.18.5
 ### Univariate analysis
 # Purpose: Filter 30+ variables down to 12-15 using univariate significance
 # Method: Multiple imputation (m=5) + likelihood ratio tests
-# Criteria: Variables significant (p < 0.05) in ¡Ý 3/5 imputations
+# Criteria: Variables significant (p < 0.05) in Â¡Ã 3/5 imputations
 # Output: Reduced variable set for advanced multivariate selection
 step1_robust_imputation_screening <- function(data, m, p_threshold) {
   cat("\n=== Step 1: Multiple imputation + Univariate filtering ===\n")
-  cat("Aim: 30 ¡ú 12-15 features\n")
+  cat("Aim: 30 Â¡Ãº 12-15 features\n")
   start_time <- Sys.time()
 
   ## Handling the Outcome
@@ -276,7 +271,7 @@ step1_robust_imputation_screening <- function(data, m, p_threshold) {
   ## Show details of significant variables
   sig_vars <- valid_results[valid_results$Mean_P_Value < p_threshold, ]
   if(nrow(sig_vars) > 0) {
-    cat(sprintf("\nSignificant variables (p < %.2f): %d¸ö\n", p_threshold, nrow(sig_vars)))
+    cat(sprintf("\nSignificant variables (p < %.2f): %dÂ¸Ã¶\n", p_threshold, nrow(sig_vars)))
     for(i in 1:min(10, nrow(sig_vars))) {
       cat(sprintf("  %s: p=%.6f, |coef|=%.4f, success count=%d/5\n", 
                   sig_vars$Variable[i], sig_vars$Mean_P_Value[i], 
@@ -311,7 +306,7 @@ step1_result <- step1_robust_imputation_screening(CAS_processed, m = 5, p_thresh
 # Note: Final selection includes NEU (frequency 0.5) for clinical relevance
 step2_advanced_selection <- function(step1_result, max_vars, lasso_alpha, cv_folds) {
   cat("\n=== Step 2: LASSO regression + Stepwise regression ===\n")
-  cat("Aim: 15 ¡ú 6 features\n")
+  cat("Aim: 15 Â¡Ãº 6 features\n")
   start_time <- Sys.time()
   
   ## Get data from step1 result
