@@ -1,0 +1,292 @@
+# ==============================================================================
+# Model explanation (SHAP) for the weighted multinomial model
+# ==============================================================================
+# Scale of explanation:
+#   The prediction function is the SAME function as the nomogram / web calculator
+#   (pooled weighted coefficients -> softmax). SHAP is therefore computed on the
+#   predicted-probability scale, one set of SHAP values per class:
+#       f_k(x) = P(class k | x),  baseline_k = mean predicted P(class k)
+#   For every person: baseline_k + sum_j SHAP_jk = f_k(x), and sum_k f_k(x) = 1.
+# 
+# Adapted by: Yongqi Zheng
+# Repository: https://github.com/dundun276/multinomial-atherosclerosis-T2DM
+# ==============================================================================
+library(dplyr)      # version 1.1.4
+library(ggplot2)    # version 3.5.1
+library(patchwork)  # version 1.3.0
+library(kernelshap) # version 0.7.0
+library(shapviz)    # version 0.9.7
+
+features    <- c("Age", "Smoking", "Hypertension", "CEA", "GFR", "NEU")
+class_names <- c("Normal", "Thickening", "Plaque")
+class_cols  <- c(Normal = "#4DBBD5", Thickening = "#F39B7F", Plaque = "#DC0000")
+base_theme <- theme_bw(base_size = 14) +
+  theme(
+    plot.title = element_text(size = 16, face = "bold", hjust = 0.5), # Center title
+    plot.title.position = "plot", # Center over the whole figure, not just the panel
+    axis.text.y = element_text(size = 12, color = "black"),
+    axis.text.x = element_text(size = 12, color = "black"),
+    axis.title = element_text(size = 13, face = "bold"),
+    legend.title = element_text(size = 12, face = "bold"),
+    legend.text = element_text(size = 11)
+    )
+theme_set(base_theme)
+
+
+
+# Prediction function = nomogram / calculator (weighted pooled coefficients)
+# ==============================================================================
+get_beta <- function(cmp) {
+  d <- pooled_sum %>% filter(comparison == cmp)
+  setNames(d$estimate, d$term)
+  }
+b2 <- get_beta("Outcome2_vs_Outcome1")   # Thickening vs Normal
+b3 <- get_beta("Outcome3_vs_Outcome1")   # Plaque vs Normal
+stopifnot(identical(names(b2), c("(Intercept)", features)),
+          identical(names(b3), c("(Intercept)", features)))
+
+pred_fun <- function(object, X, ...) {
+  X  <- as.data.frame(X)[, features, drop = FALSE]
+  X[] <- lapply(X, function(v) as.numeric(as.character(v)))
+  Xm  <- cbind(`(Intercept)` = 1, as.matrix(X))
+  lp2 <- drop(Xm %*% b2[colnames(Xm)])
+  lp3 <- drop(Xm %*% b3[colnames(Xm)])
+  den <- 1 + exp(lp2) + exp(lp3)
+  cbind(Normal = 1 / den, Thickening = exp(lp2) / den, Plaque = exp(lp3) / den)
+  }
+
+# CHECK: the three example patients of CAS 2.4 must reproduce the nomogram output
+patients <- data.frame(
+  Age          = c(69, 60, 55),
+  Smoking      = c(1, 0, 0),
+  Hypertension = c(1, 1, 0),
+  CEA          = c(4.71, 1.83, 0.57),
+  GFR          = c(80.17, 103.42, 78.82),
+  NEU          = c(3.89, 3.85, 2.69)
+  )
+rownames(patients) <- c("Patient_1", "Patient_2", "Patient_3")
+round(pred_fun(NULL, patients), 4)
+
+
+
+# SHAP values with kernelshap (exact enumeration: 6 features = 64 coalitions)
+# ==============================================================================
+prep_X <- function(j) {
+  stacked_data_og %>%
+    filter(.imp == j) %>%
+    select(all_of(features)) %>%
+    mutate(across(everything(), ~ as.numeric(as.character(.x))))
+  }
+
+run_shap <- function(X, seed = 123, bg_n = 200) {
+  set.seed(seed)
+  bg <- X[sample(nrow(X), bg_n), ]
+  kernelshap(object = NULL, X = X, bg_X = bg, pred_fun = pred_fun,
+             exact = TRUE, verbose = FALSE)
+  }
+
+X1 <- prep_X(1)     # figures are drawn from imputation 1
+ks <- run_shap(X1)
+sv <- shapviz(ks)   # mshapviz: Normal / Thickening / Plaque
+
+# CHECK: additivity  baseline + sum(SHAP) == prediction (should be ~0)
+max(abs(sapply(seq_along(class_names), function(k)
+  ks$baseline[k] + rowSums(ks$S[[k]]) - pred_fun(NULL, X1)[, k])))
+
+# mean(|SHAP|), features x classes
+shap_importance <- sapply(ks$S, function(S) colMeans(abs(S)))
+colnames(shap_importance) <- class_names
+shap_importance_table <- data.frame(Variable = rownames(shap_importance), round(shap_importance, 4),
+                                    Overall = round(rowSums(shap_importance), 4), row.names = NULL)
+shap_importance_table <- shap_importance_table[order(-shap_importance_table$Overall), ]
+write.csv(shap_importance_table, "SHAP_Variable_Importance_Mean_Absolute_Values.csv", row.names = FALSE)
+print(shap_importance_table)
+
+
+
+# Overall variable importance (sum of the three classes, stacked)
+# ==============================================================================
+long_importance <- as.data.frame(as.table(shap_importance)) %>%
+  setNames(c("Variable", "Class", "MeanAbsSHAP")) %>%
+  mutate(Variable = factor(Variable, levels = rev(shap_importance_table$Variable)),
+         Class    = factor(Class, levels = rev(class_names)))
+total_importance <- long_importance %>% group_by(Variable) %>% summarise(Total = sum(MeanAbsSHAP), .groups = "drop")
+
+brk_overall <- pretty(c(0, max(total_importance$Total) * 1.1), n = 5)
+
+figure_overall_importance <- ggplot(long_importance, aes(MeanAbsSHAP, Variable, fill = Class)) +
+  geom_col(width = 0.65) +
+  geom_text(data = total_importance, aes(Total, Variable, label = sprintf("%.3f", Total)),
+            inherit.aes = FALSE, hjust = -0.15, size = 4.0) +
+  scale_fill_manual(values = class_cols, breaks = class_names) +
+  scale_x_continuous(
+    breaks = brk_overall,
+    labels = sprintf("%.2f", brk_overall),
+    limits = range(brk_overall),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  labs(x = "Mean |SHAP value| (Summed over classes)", y = NULL,
+       title = "Overall Variable Importance") +
+  theme(
+    legend.position = c(0.95, 0.05), 
+    legend.justification = c(1, 0),
+    legend.background = element_blank(),
+    legend.key = element_blank(),
+    legend.margin = margin(0, 0, 0, 0),
+    plot.margin = margin(10, 25, 10, 10),
+    plot.title   = element_text(size = 15, face = "bold", hjust = 0.5),
+    axis.title.x = element_text(size = 12, face = "bold"),
+    axis.text.y  = element_text(size = 10, face = "bold")
+    )
+ggsave("SHAP_Overall_Importance.png", figure_overall_importance, width = 8, height = 3, dpi = 300)
+
+
+
+# Variable importance within each class (each class ranked on its own)
+# ==============================================================================
+custom_bar <- function(cn) {
+  df <- data.frame(
+    Variable = features,
+    MeanAbsSHAP = colMeans(abs(ks$S[[cn]]))
+  ) %>% arrange(MeanAbsSHAP)
+  brk <- pretty(c(0, max(df$MeanAbsSHAP) * 1.3), n = 4)
+  ggplot(df, aes(x = MeanAbsSHAP, y = reorder(Variable, MeanAbsSHAP))) +
+    geom_col(fill = class_cols[cn], width = 0.7) +
+    geom_text(aes(label = sprintf("%.3f", MeanAbsSHAP)), hjust = -0.1, size = 4) +
+    labs(x = "Mean |SHAP value|", y = NULL, title = cn) +
+    scale_x_continuous(
+      breaks = brk,
+      labels = sprintf("%.2f", brk),
+      limits = range(brk),
+      expand = expansion(mult = c(0, 0))
+      ) +
+    theme(
+      panel.grid.minor = element_blank(),
+      plot.margin = margin(t = 5, r = 10, b = 5, l = 0),
+      plot.title   = element_text(size = 14, face = "bold", hjust = 0.5),
+      axis.title.x = element_text(size = 13, face = "bold"),
+      axis.text.y  = element_text(size = 11, face = "bold")
+      )
+  }
+
+figure_within_importance <- (custom_bar("Normal") | custom_bar("Thickening") | custom_bar("Plaque")) +
+  plot_annotation(title = "Variable Importance within Each Class",
+                  theme = theme(
+                    plot.title = element_text(hjust = 0.5, size = 23, face = "bold", 
+                                              margin = margin(t = 6, b = 4)),
+                    plot.title.position = "plot")
+                  )
+ggsave("SHAP_Within_Class_Importance.png", figure_within_importance, width = 12, height = 4, dpi = 300)
+
+
+
+# Dependence plot (how the variable X contribution changes with its value)
+# ==============================================================================
+top_vars   <- c("Age", "Smoking", "Hypertension", "GFR")
+class_list <- c("Normal", "Thickening", "Plaque")
+
+dep_plot <- function(var_name, class_name) {
+  s   <- sv[[class_name]]$S[, var_name]
+  brk <- pretty(range(s), n = 5)
+  d   <- max(0, -floor(log10(brk[2] - brk[1])))
+  sv_dependence(sv[[class_name]], v = var_name, color_var = NULL, alpha = 0.6,
+                color = unname(class_cols[class_name])) +
+    labs(x = NULL, y = NULL, title = NULL) +
+    scale_y_continuous(breaks = brk, limits = range(brk), 
+                       labels = function(x) formatC(x, format = "f", digits = d), 
+                       expand = expansion(mult = 0.02)) +
+    theme(panel.grid.minor = element_blank(),
+          plot.margin = margin(t = 5, r = 15, b = 5, l = 5, unit = "pt"),
+          axis.text.x = element_text(size = 13), 
+          axis.text.y = element_text(size = 13))
+  }
+
+header <- function(txt, angle = 0) {
+  ggplot() +
+    annotate("text", x = 0, y = 0, label = txt, size = 8, fontface = "bold", angle = angle) +
+    theme_void()
+  }
+
+plot_list <- c(list(plot_spacer()), lapply(class_list, header))
+for (v in top_vars) {
+  plot_list <- c(plot_list, list(header(v, 90)),
+                 lapply(class_list, function(cl) dep_plot(v, cl)))
+  }
+
+figure_dependence <- wrap_plots(plot_list, ncol = 4,
+                                widths  = c(0.07, 1, 1, 1),
+                                heights = c(0.12, 1, 1, 1, 1)) +
+  plot_annotation(title = "SHAP Dependence Plots",
+                  theme = theme(
+                    plot.title = element_text(hjust = 0.5, size = 32, face = "bold",
+                                              margin = margin(t = 10, b = 2)),
+                    plot.title.position = "plot")
+                  )
+ggsave("SHAP_Dependence_Plots.png", figure_dependence, width = 18, height = 14, dpi = 300)
+
+
+
+# Individual explanations: one patient per class
+# ==============================================================================
+background_patients <- X1[sample(nrow(X1), 200), ]
+ks_patients <- kernelshap(NULL, X = patients, bg_X = background_patients, pred_fun = pred_fun,
+                          exact = TRUE, verbose = FALSE)
+sv_patients <- shapviz(ks_patients)
+patient_classes <- c("Plaque", "Thickening", "Normal")
+shap_fill <- c("#3B4992FF", "#EE0000FF")
+
+strip_arrow_border <- function(p) {
+  is_arrow <- sapply(p$layers, function(l) inherits(l$geom, "GeomGeneArrow"))
+  for (k in which(is_arrow)) {p$layers[[k]]$aes_params$linetype <- "blank"}
+  p}
+
+waterfall_patient <- function(i, cls = patient_classes[i]) {
+  p <- sv_waterfall(sv_patients[[cls]], row_id = i, fill_colors = shap_fill)
+  p <- strip_arrow_border(p)
+  is_txt <- sapply(p$layers, function(l) inherits(l$geom, "GeomText"))
+  for (k in which(is_txt)) {
+    if (!is.null(p$layers[[k]]$aes_params$label))
+      p$layers[[k]]$aes_params$size <- 4.5
+    }
+  p +  ggtitle(sprintf("Patient %d (Predicted %s)", i, cls)) +
+    theme(
+      plot.title = element_text(hjust = 0.5, size = 16, face = "bold",
+                                margin = margin(t = 5, b = 0)), 
+      plot.title.position = "plot",
+      axis.text.y = element_text(size = 13, face = "bold"),
+      axis.text.x = element_text(size = 13),
+      axis.title.x = element_text(size = 14, face = "bold")
+      )
+  }
+
+for (i in 1:3) {
+  ggsave(sprintf("SHAP_Waterfall_Patient%d.png", i), 
+         waterfall_patient(i), width = 8, height = 4.5, dpi = 300)
+  }
+
+p_force_combined <- wrap_plots(lapply(1:3, waterfall_patient), ncol = 1)
+ggsave("SHAP_Waterfall_Combined.png", 
+       p_force_combined, width = 12, height = 12, dpi = 300)
+
+
+# Supplementary table: contributions of every variable to every class, per patient
+patient_contribution_table <- do.call(rbind, lapply(seq_along(class_names), function(k)
+  data.frame(Patient = rownames(patients), Class = class_names[k],
+             Baseline = ks_patients$baseline[k],
+             round(ks_patients$S[[k]], 4),
+             Prediction = round(pred_fun(NULL, patients)[, k], 4), row.names = NULL)))
+write.csv(patient_contribution_table, "SHAP_Individual_Patient_Contributions.csv", row.names = FALSE)
+
+
+
+# Optional: are the within-class rankings the same across the 5 imputations?
+# ==============================================================================
+# rank_by_imp <- lapply(1:5, function(j) {
+#   kj <- if (j == 1) ks else run_shap(prep_X(j))
+#   r  <- sapply(kj$S, function(S) rank(-colMeans(abs(S)), ties.method = "min"))
+#   colnames(r) <- class_names
+#   data.frame(Imputation = j, Variable = rownames(r), r, row.names = NULL)
+#   })
+# rank_tbl <- do.call(rbind, rank_by_imp)
+# write.csv(rank_tbl, "SHAP_rank_by_imputation.csv", row.names = FALSE)
+# print(rank_tbl)
