@@ -12,9 +12,18 @@
 #   Polytomous recalibration implementation
 #   Comprehensive visualization system
 #
-# Adapted by: Yongqi Zheng | Contact: dundun276@126.com
-# Usage: For academic non-commercial research only. Citation required.
+# Adapted by: Yongqi Zheng
+# Repository: https://github.com/dundun276/multinomial-atherosclerosis-T2DM
 # ==============================================================================
+library(dplyr)     # version 1.1.4
+library(tidyr)     # version 1.3.1
+library(pROC)      # version 1.18.5
+library(mice)      # version 3.17.0
+library(nnet)      # version 7.3-20
+library(VGAM)      # version 1.1-13
+library(ggplot2)   # version 3.5.1
+library(gridExtra) # version 2.3
+library(patchwork) # version 1.3.0
 
 # Utility functions
 # ==============================================================================
@@ -94,88 +103,9 @@ fit_calibration_model <- function(probs, outcomes, class_label) {
     }
 
 
-### Results formatting
-format_calibration_results <- function(cal_results, method_names, outcome_names) {
-  for (i in 0:2) {
-    class_key <- paste0("Outcome_", i)
-    cat(sprintf("\n%s:\n", outcome_names[i + 1]))
-    for (method in method_names) {
-      if (method %in% names(cal_results) && class_key %in% names(cal_results[[method]])) {
-        slope <- cal_results[[method]][[class_key]]$slope
-        intercept <- cal_results[[method]][[class_key]]$intercept
-        cat(sprintf("%-20s Slope:%6.3f  Intercept:%6.3f\n", 
-                    method, 
-                    ifelse(is.na(slope), NA, slope),
-                    ifelse(is.na(intercept), NA, intercept)))
-        }
-      }
-    }
-  }
-
-
-
-# Model prediction
+# Discrimination functions
 # Methodology adapted from Gehringer et al. (2024)
 # ==============================================================================
-### Linear predictor (LP)
-form <- as.formula(Outcome ~ Age + Smoking + Hypertension + CEA + GFR + NEU)
-design_mat <- model.matrix(form, data = stacked_data_og)
-# Filtering out estimates and covariates for Outcome 2 vs 1
-coeffs_cat2 <- pooled_sum %>%
-  filter(comparison == "Outcome2_vs_Outcome1") %>%
-  select(term, estimate, std.error, p.value, Odds.ratio, Confint_lower, Confint_upper)
-linear_pred_2 <- as.numeric(cbind(1, design_mat[, coeffs_cat2$term[-1]]) %*% coeffs_cat2$estimate)
-
-# Filtering out estimates and covariates for Outcome 3 vs 1
-coeffs_cat3 <- pooled_sum %>%
-  filter(comparison == "Outcome3_vs_Outcome1") %>%
-  select(term, estimate, std.error, p.value, Odds.ratio, Confint_lower, Confint_upper)
-linear_pred_3 <- as.numeric(cbind(1, design_mat[, coeffs_cat3$term[-1]]) %*% coeffs_cat3$estimate)
-
-
-### Normalized original prediction probability for each sample
-pred_results <- stacked_data_og %>%
-  filter(.imp != 0) %>%
-  mutate(
-    lp_cat2 = linear_pred_2,
-    lp_cat3 = linear_pred_3
-    ) %>%
-  bind_cols(calculate_multinomial_probs(linear_pred_2, linear_pred_3))
-
-
-### Calculate means of probabilities and linear predictors
-prob_and_lp_means <- pred_results %>%
-  group_by(.id) %>%
-  summarise(
-    Outcome = unique(Outcome),
-    .groups = 'drop',
-    # Probability means
-    prob_avg_cat1 = mean(prob_cat1), 
-    prob_avg_cat2 = mean(prob_cat2), 
-    prob_avg_cat3 = mean(prob_cat3),
-    # LP means
-    lp_avg_cat2 = mean(lp_cat2), 
-    lp_avg_cat3 = mean(lp_cat3)
-    )
-
-
-### Creating the probability matrix
-prob_matrix_data <- prob_means %>%
-  select(prob_avg_cat1, prob_avg_cat2, prob_avg_cat3) %>%
-  rename("prob(cat.1)" = prob_avg_cat1, "prob(cat.2)" = prob_avg_cat2, "prob(cat.3)" = prob_avg_cat3)
-table(round(prob_matrix_data$`prob(cat.1)` + 
-              prob_matrix_data$`prob(cat.2)` + 
-              prob_matrix_data$`prob(cat.3)`, 10))
-prob_matrix <- as.matrix(prob_matrix_data)
-
-
-
-# Discrimination analysis
-# Methodology adapted from Gehringer et al. (2024)
-# ==============================================================================
-library(dplyr) # version 1.1.4
-library(pROC)  # version 1.18.5
-
 ## PDI Calculation
 calculate_pdi_3cat <- function(Outcome, probs) {
   Outcome <- as.numeric(Outcome)
@@ -227,13 +157,6 @@ calculate_pdi_3cat <- function(Outcome, probs) {
     )
   return(Z)
   }
-pdi_results <- calculate_pdi_3cat(step1_result$data_clean$Outcome, prob_matrix)
-pdi_results
-# Outcome 1: 0.667
-# Outcome 2: 0.480
-# Outcome 3: 0.551
-# Weigh PDI  0.593
-pdi_results$pdi_mean # Mean PDI: 0.566
 
 
 ### Pairwise c-statistics
@@ -241,9 +164,9 @@ calculate_cstat <- function(data, exclude_outcome, model_name) {
   filtered_data <- data %>%
     filter(Outcome != exclude_outcome) %>%
     mutate(Outcome = droplevels(Outcome))
-  roc_model <- roc(Outcome ~ prob_avg, data = filtered_data)
+  roc_model <- roc(Outcome ~ prob_avg, data = filtered_data, direction = "<", quiet = TRUE)
   std_error <- sqrt(var(roc_model))
-  cat(sprintf("%s: AUC: %.3f, 95%%CI: %.3f C%.3f\n", 
+  cat(sprintf("%s: AUC: %.3f, 95%%CI: %.3f-%.3f\n", 
               model_name, roc_model$auc, 
               roc_model$auc - 1.96 * std_error, roc_model$auc + 1.96 * std_error))
   return(list(
@@ -252,18 +175,6 @@ calculate_cstat <- function(data, exclude_outcome, model_name) {
     upper_ci = roc_model$auc + 1.96 * std_error
     ))
   }
-# AUC value for Submodel 1 (filter out Outcome 3)
-prob_mean_cat2 <- prob_and_lp_means %>%
-  select(.id, Outcome, prob_avg_cat2) %>%
-  rename(prob_avg = prob_avg_cat2)
-cstat_cat2 <- calculate_cstat(prob_mean_cat2, 2, 
-                              "Submodel 1 (Outcome 2vs1)") # AUC: 0.749, 95%CI: 0.702 C0.797
-# AUC value for Submodel 2 (filter out Outcome 2)
-prob_mean_cat3 <- prob_and_lp_means %>%
-  select(.id, Outcome, prob_avg_cat3) %>%
-  rename(prob_avg = prob_avg_cat3)
-cstat_cat3 <- calculate_cstat(prob_mean_cat3, 1, 
-                              "Submodel 2 (Outcome 3vs1)") # AUC: 0.790, 95%CI: 0.762 C0.818
 
 
 ### Nagelkerke R2
@@ -273,12 +184,15 @@ calculate_nagelkerke_r2 <- function(prob_and_lp_means) {
       select(Outcome, lp_avg_cat2, lp_avg_cat3) %>%
       rename(LP2vs1 = lp_avg_cat2, LP3vs1 = lp_avg_cat3)
     # Calculate LRT
-    null_model <- multinom(Outcome ~ 1, data = lp_for_r2)
-    full_model <- multinom(Outcome ~ LP2vs1 + LP3vs1, data = lp_for_r2)
+    null_model <- multinom(Outcome ~ 1, data = lp_for_r2, trace = FALSE)
+    full_model <- multinom(Outcome ~ LP2vs1 + LP3vs1, data = lp_for_r2, trace = FALSE)
     likelihood_ratio <- -2 * (as.numeric(logLik(null_model)) - as.numeric(logLik(full_model)))
     # Calculate R2
-    cox_snell_r2 <- 1 - exp(-likelihood_ratio / nrow(lp_for_r2))
-    nagelkerke_r2 <- cox_snell_r2 / 0.75
+    n_obs <- nrow(lp_for_r2)
+    cox_snell_r2 <- 1 - exp(-likelihood_ratio / n_obs)
+    # Maximum attainable Cox-Snell R2 = 1 - exp(2 * logLik(null) / n)
+    max_cox_snell <- 1 - exp(2 * as.numeric(logLik(null_model)) / n_obs)
+    nagelkerke_r2 <- cox_snell_r2 / max_cox_snell
     return(list(
       cox_snell = round(cox_snell_r2, 3),
       nagelkerke = round(nagelkerke_r2, 3)
@@ -287,141 +201,132 @@ calculate_nagelkerke_r2 <- function(prob_and_lp_means) {
       return(list(cox_snell = NA, nagelkerke = NA))
     })
   }
-nagelkerke_r2 <- calculate_nagelkerke_r2(prob_and_lp_means)
-nagelkerke_r2$nagelkerke # 0.350
 
 
 
-# Calibration analysis
+# Calibration functions
 # ==============================================================================
-library(mice)  # version 3.17.0
-library(nnet)  # version 7.3-20
-library(dplyr) # version 1.1.4
-library(VGAM)  # version 1.1-13
-library(ggplot2)   # version 3.5.1
-library(gridExtra) # version 2.3
+# Fitting and applying are separated so that the same code serves
+#   (i) cross-validated recalibration in the development cohort (below), and
+#   (ii) frozen recalibration of an external cohort.
 
-### Prepare individual-level data
-individual_data <- prob_and_lp_means %>%
-  select(.id, Outcome, prob_avg_cat1, prob_avg_cat2, prob_avg_cat3, lp_avg_cat2, lp_avg_cat3) %>%
-  rename(
-    Pi1 = prob_avg_cat1, 
-    Pi2 = prob_avg_cat2, 
-    Pi3 = prob_avg_cat3,
-    LP2_mean = lp_avg_cat2,
-    LP3_mean = lp_avg_cat3
-    )
-
-cat("Sample size:", nrow(individual_data), "\n")
-Outcome_table <- table(individual_data$Outcome)
-cat("Outcome distribution:", paste(Outcome_table, collapse = ", "), "\n")
-cat("Outcome proportions:", paste(round(prop.table(Outcome_table), 3), collapse = ", "), "\n")
-
-
-### One-vs-Rest Platt Calibration
-platt_calibration <- function(probabilities, outcomes, class_label) {
-  return(fit_calibration_model(probabilities, outcomes, class_label))
+### One-vs-Rest Platt parameters
+# One logistic recalibration model per outcome; list keyed Outcome_1 .. Outcome_3
+fit_platt_params <- function(data) {
+  params <- list()
+  for (class_idx in 0:2) {
+    cat(sprintf("Calibrating outcome %d:\n", class_idx + 1))
+    params[[paste0("Outcome_", class_idx + 1)]] <- fit_calibration_model(
+      data[[paste0("Pi", class_idx + 1)]], data$Outcome, class_idx)
+    }
+  return(params)
   }
 
-### 10-fold Cross Validation for OvA Platt
+
+### Apply Platt parameters to a probability matrix (columns = outcome 1..3)
+apply_platt_params <- function(probs, params) {
+  probs <- as.matrix(probs)
+  calibrated <- matrix(NA_real_, nrow(probs), 3)
+  for (class_idx in 0:2) {
+    p_safe <- pmax(pmin(as.numeric(probs[, class_idx + 1]), 0.999), 0.001)
+    cp <- params[[paste0("Outcome_", class_idx + 1)]]
+    calibrated[, class_idx + 1] <- if (cp$converged) {
+      plogis(cp$intercept + cp$slope * qlogis(p_safe))
+      } else {
+        p_safe
+        }
+    }
+  # Re-normalize so that the three probabilities sum to 1
+  row_sums <- rowSums(calibrated, na.rm = TRUE)
+  valid_rows <- !is.na(row_sums) & row_sums > 0
+  calibrated[valid_rows, ] <- calibrated[valid_rows, ] / row_sums[valid_rows]
+  return(calibrated)
+  }
+
+
+### Polytomous recalibration (multinomial model on the two linear predictors)
+fit_polcal_model <- function(data) {
+  cal_df <- data.frame(
+    outcome = factor(data$Outcome, levels = c("0", "1", "2")),
+    LP2 = data$LP2_mean,
+    LP3 = data$LP3_mean
+    )
+  vglm(outcome ~ LP2 + LP3, family = multinomial(refLevel = "0"), data = cal_df)
+  }
+
+predict_polcal <- function(model, data) {
+  newdata <- data.frame(LP2 = data$LP2_mean, LP3 = data$LP3_mean)
+  unname(as.matrix(predict(model, newdata = newdata, type = "response")))
+  }
+
+
+### 10-fold cross-validated recalibration (development cohort)
+make_cv_folds <- function(n_obs, n_folds = 10, seed = 123) {
+  set.seed(seed)
+  sample(rep(1:n_folds, length.out = n_obs))
+  }
+
 cv_calibration <- function(data, n_folds = 10) {
   n_obs <- nrow(data)
-  set.seed(123)
-  fold_ids <- sample(rep(1:n_folds, length.out = n_obs))
-  
-  ## Initialize result storage
-  original_probs <- matrix(NA, n_obs, 3)
-  calibrated_probs <- matrix(NA, n_obs, 3)
+  fold_ids <- make_cv_folds(n_obs, n_folds)
+  prob_cols <- c("Pi1", "Pi2", "Pi3")
+  original_probs <- matrix(NA_real_, n_obs, 3)
+  calibrated_probs <- matrix(NA_real_, n_obs, 3)
   fold_params <- list()
-  
   for (fold in 1:n_folds) {
     cat(sprintf("\n--- Fold %d ---\n", fold))
-    ## Split training and test data
     test_idx <- which(fold_ids == fold)
-    train_idx <- which(fold_ids != fold)
-    train_data <- data[train_idx, ]
+    train_data <- data[fold_ids != fold, ]
     test_data <- data[test_idx, ]
     cat(sprintf("Train: %d, Test: %d\n", nrow(train_data), nrow(test_data)))
-    
-    ## Store original probabilities
-    original_probs[test_idx, ] <- as.matrix(test_data[, c("Pi1", "Pi2", "Pi3")])
-    
-    ## Calibrate each class
-    current_fold_params <- list()
-    test_calibrated <- matrix(NA, nrow(test_data), 3)
-    for (class_idx in 0:2) {
-      cat(sprintf("Calibrating outcome %d:\n", class_idx + 1))
-      # Train calibration model
-      train_probs <- train_data[[paste0("Pi", class_idx + 1)]]
-      cal_result <- platt_calibration(train_probs, train_data$Outcome, class_idx)
-      current_fold_params[[paste0("Outcome_", class_idx + 1)]] <- cal_result
-      # Apply to test set
-      test_probs <- test_data[[paste0("Pi", class_idx + 1)]]
-      test_probs_safe <- pmax(pmin(as.numeric(test_probs), 0.999), 0.001)
-      test_logits <- log(test_probs_safe / (1 - test_probs_safe))
-      if (cal_result$converged) {
-        cal_logits <- cal_result$intercept + cal_result$slope * test_logits
-        cal_probs <- 1 / (1 + exp(-cal_logits))
-        } else {
-          cal_probs <- test_probs_safe
-          }
-      test_calibrated[, class_idx + 1] <- cal_probs
-      }
-    
-    ## Re-normalize probabilities
-    row_sums <- rowSums(test_calibrated, na.rm = TRUE)
-    valid_rows <- !is.na(row_sums) & row_sums > 0
-    test_calibrated[valid_rows, ] <- test_calibrated[valid_rows, ] / row_sums[valid_rows]
-    
-    ## Store calibrated probabilities
-    calibrated_probs[test_idx, ] <- test_calibrated
-    fold_params[[fold]] <- current_fold_params
+    original_probs[test_idx, ] <- as.matrix(test_data[, prob_cols])
+    fold_params[[fold]] <- fit_platt_params(train_data)
+    calibrated_probs[test_idx, ] <- apply_platt_params(test_data[, prob_cols], fold_params[[fold]])
     }
-  return(list(
-    original_probs = original_probs, calibrated_probs = calibrated_probs, fold_params = fold_params))
+  return(list(original_probs = original_probs, calibrated_probs = calibrated_probs,
+              fold_params = fold_params))
   }
 
-
-### Polcal Calibration
 polcal_cv_calibration <- function(data, n_folds = 10) {
   n_obs <- nrow(data)
-  set.seed(123)
-  fold_ids <- sample(rep(1:n_folds, length.out = n_obs))
-  polcal_probs <- matrix(NA, n_obs, 3)
+  fold_ids <- make_cv_folds(n_obs, n_folds)
+  polcal_probs <- matrix(NA_real_, n_obs, 3)
   polcal_params <- list()
   for (fold in 1:n_folds) {
     cat(sprintf("\n--- Polcal Fold %d ---\n", fold))
     test_idx <- which(fold_ids == fold)
-    train_idx <- which(fold_ids != fold)
-    train_data <- data[train_idx, ]
+    train_data <- data[fold_ids != fold, ]
     test_data <- data[test_idx, ]
-    
-    tryCatch({
-      ## Prepare training data
-      train_df <- data.frame(
-        outcome = factor(train_data$Outcome, levels = c("0", "1", "2")),
-        LP2 = train_data$LP2_mean,
-        LP3 = train_data$LP3_mean
-        )
-      
-      ## Fit VGLM model
-      cal_model <- vglm(outcome ~ LP2 + LP3, family = multinomial(refLevel = "0"), data = train_df)
-      
-      ## Predict on test set
-      test_df <- data.frame(LP2 = test_data$LP2_mean, LP3 = test_data$LP3_mean)
-      cal_preds <- predict(cal_model, newdata = test_df, type = "response")
-      polcal_probs[test_idx, ] <- cal_preds
-      polcal_params[[fold]] <- list(coefficients = coef(cal_model), converged = TRUE)
-      cat(sprintf("Fold %d: Polcal successful\n", fold))
+    fit <- tryCatch({
+      model <- fit_polcal_model(train_data)
+      list(probs = predict_polcal(model, test_data), coefficients = coef(model))
       }, error = function(e) {
         warning(sprintf("Fold %d Polcal failed: %s", fold, e$message))
-        
-      ## Use original probabilities
+        NULL
+        })
+    if (is.null(fit)) {
+      # Fall back to the original probabilities
       polcal_probs[test_idx, ] <- as.matrix(test_data[, c("Pi1", "Pi2", "Pi3")])
       polcal_params[[fold]] <- list(converged = FALSE)
-      })
+      } else {
+        polcal_probs[test_idx, ] <- fit$probs
+        polcal_params[[fold]] <- list(coefficients = fit$coefficients, converged = TRUE)
+        cat(sprintf("Fold %d: Polcal successful\n", fold))
+        }
     }
   return(list(calibrated_probs = polcal_probs, fold_params = polcal_params))
+  }
+
+
+### Frozen recalibration (external validation)
+# Fit once on the full development sample, then apply unchanged to a new cohort
+fit_frozen_recalibration <- function(individual) {
+  list(platt = fit_platt_params(individual), polcal = fit_polcal_model(individual))
+  }
+
+apply_frozen_recalibration <- function(frozen, pred_obj) {
+  list(`Platt scaling` = apply_platt_params(pred_obj$individual[, c("Pi1", "Pi2", "Pi3")], frozen$platt),
+       `Polytomous recalibration` = predict_polcal(frozen$polcal, pred_obj$individual))
   }
 
 
@@ -452,117 +357,167 @@ calculate_brier <- function(predicted_probs, true_outcomes) {
 
 ### Calibration Statistics
 calculate_calibration_stats <- function(predicted_probs, true_outcomes) {
+  failed <- list(slope = NA_real_, intercept = NA_real_, converged = FALSE)
   results <- list()
-  
   for (class_idx in 0:2) {
-    class_probs <- predicted_probs[, class_idx + 1]
-    validated_data <- validate_data(class_probs, true_outcomes, class_idx)
-    # Check validated_data$valid and sample size
-    if (!validated_data$valid || length(validated_data$outcomes) < 10) {
-      results[[paste0("Outcome_", class_idx)]] <- list(slope = NA, intercept = NA, converged = FALSE)
+    key <- paste0("Outcome_", class_idx)
+    vd <- validate_data(predicted_probs[, class_idx + 1], true_outcomes, class_idx)
+    if (!vd$valid) {
+      results[[key]] <- failed
       next
       }
-    tryCatch({
-      cal_model <- glm(validated_data$outcomes ~ validated_data$logits, family = binomial())
-      coefs <- coef(cal_model)
-      results[[paste0("Outcome_", class_idx)]] <- list(
-        slope = coefs[2], intercept = coefs[1], converged = TRUE
-        )
-      }, error = function(e) {
-        results[[paste0("Outcome_", class_idx)]] <- list(slope = NA, intercept = NA, converged = FALSE)
-        })
+    results[[key]] <- tryCatch({
+      coefs <- coef(glm(vd$outcomes ~ vd$logits, family = binomial()))
+      list(slope = unname(coefs[2]), intercept = unname(coefs[1]), converged = TRUE)
+      }, error = function(e) failed)
     }
   return(results)
   }
 
 
-### Results formatting function
-format_calibration_results <- function(cal_results, method_names, outcome_names) {
-  for (i in 0:2) {
-    class_key <- paste0("Outcome_", i)
-    cat(sprintf("\n%s:\n", outcome_names[i + 1]))
-    for (method in method_names) {
-      if (method %in% names(cal_results) && class_key %in% names(cal_results[[method]])) {
-        slope <- cal_results[[method]][[class_key]]$slope
-        intercept <- cal_results[[method]][[class_key]]$intercept
-        converged <- cal_results[[method]][[class_key]]$converged
-        if (converged && !is.na(slope) && !is.na(intercept)) {
-          cat(sprintf("%-25s Slope:%6.3f  Intercept:%6.3f\n", 
-                      method, slope, intercept))
-          } else {
-            cat(sprintf("%-25s No valid calibration\n", method))
-            }
-        }
-      }
+
+# Model prediction and result containers
+# ==============================================================================
+### Prediction data builder
+# Pooled coefficients + stacked imputed data -> subject-level mean probabilities and LPs
+build_pred_data <- function(pooled, stacked_data, form) {
+  stacked <- stacked_data %>% filter(.imp != 0)
+  design_mat <- model.matrix(form, data = stacked)
+  
+  # Fail early with a readable message instead of "subscript out of bounds"
+  needed_terms <- setdiff(unique(pooled$term), "(Intercept)")
+  absent_terms <- setdiff(needed_terms, colnames(design_mat))
+  if (length(absent_terms) > 0) {
+    stop("Coefficient terms not found among the design-matrix columns: ",
+         paste(absent_terms, collapse = ", "), "\n  Design-matrix columns: ",
+         paste(colnames(design_mat), collapse = ", "),
+         "\n  Check that predictors are coded exactly as in the development data ",
+         "(e.g. numeric 0/1 vs. factor).")
     }
+  if (nrow(design_mat) != nrow(stacked)) {
+    stop(nrow(stacked) - nrow(design_mat), " rows with missing predictor values were dropped ",
+         "by model.matrix; impute all predictors before calling build_pred_data().")
+    }
+  
+  # LP for one comparison; the first term is the intercept
+  get_lp <- function(cmp) {
+    cf <- pooled %>% filter(comparison == cmp)
+    as.numeric(cbind(1, design_mat[, cf$term[-1]]) %*% cf$estimate)
+    }
+  lp2 <- get_lp("Outcome2_vs_Outcome1")
+  lp3 <- get_lp("Outcome3_vs_Outcome1")
+  pred_results <- stacked %>%
+    mutate(lp_cat2 = lp2, lp_cat3 = lp3) %>%
+    bind_cols(calculate_multinomial_probs(lp2, lp3))
+  
+  # Average over imputations for each subject
+  pred <- pred_results %>%
+    group_by(.id) %>%
+    summarise(
+      Outcome = unique(Outcome),
+      prob_avg_cat1 = mean(prob_cat1), 
+      prob_avg_cat2 = mean(prob_cat2), 
+      prob_avg_cat3 = mean(prob_cat3),
+      lp_avg_cat2 = mean(lp_cat2), 
+      lp_avg_cat3 = mean(lp_cat3),
+      .groups = "drop"
+      )
+  prob_matrix <- as.matrix(pred[, c("prob_avg_cat1", "prob_avg_cat2", "prob_avg_cat3")])
+  colnames(prob_matrix) <- c("prob(cat.1)", "prob(cat.2)", "prob(cat.3)")
+  stopifnot(all(abs(rowSums(prob_matrix) - 1) < 1e-8))
+  
+  # Input format required by the calibration functions
+  individual <- pred %>%
+    rename(Pi1 = prob_avg_cat1, Pi2 = prob_avg_cat2, Pi3 = prob_avg_cat3,
+           LP2_mean = lp_avg_cat2, LP3_mean = lp_avg_cat3)
+  return(list(pred = pred, prob_matrix = prob_matrix, individual = individual))
   }
 
 
-### Execute analysis
-cat("\n=== Executing OvA Platt Calibration ===\n")
-ova_results <- cv_calibration(individual_data)
-cat("\n=== Executing Polcal Calibration ===\n")
-polcal_results <- polcal_cv_calibration(individual_data)
+### Tidy metric rows
+# Every metric is stored in long format; all tables are pivots of this object
+perf_rows <- function(cohort, weighting, method, metric, group, value, 
+                      lower = NA_real_, upper = NA_real_) {
+  data.frame(Cohort = cohort, Weighting = weighting, Method = method,
+             Metric = metric, Group = group, Value = as.numeric(value),
+             Lower = as.numeric(lower), Upper = as.numeric(upper),
+             stringsAsFactors = FALSE)
+  }
 
 
-### Results Summary
-cat("\n=== Calibration Results Summary ===\n")
-original_brier <- calculate_brier(ova_results$original_probs, individual_data$Outcome)
-ova_brier <- calculate_brier(ova_results$calibrated_probs, individual_data$Outcome)
-polcal_brier <- calculate_brier(polcal_results$calibrated_probs, individual_data$Outcome)
+### Discrimination evaluation
+# Computed on the original (uncalibrated) probabilities only
+eval_discrimination <- function(pred, prob_matrix, cohort, weighting) {
+  pdi <- calculate_pdi_3cat(pred$Outcome, prob_matrix)
+  c_2v1 <- calculate_cstat(
+    dplyr::select(pred, .id, Outcome, prob_avg = prob_avg_cat2), 2, "Thickening vs. Normal")
+  c_3v1 <- calculate_cstat(
+    dplyr::select(pred, .id, Outcome, prob_avg = prob_avg_cat3), 1, "Plaque vs. Normal")
+  r2 <- calculate_nagelkerke_r2(pred)
+  perf_rows(cohort, weighting, "Original",
+            metric = c("Cstat_N_vs_T", "Cstat_N_vs_P", "PDI", "NagelkerkeR2"),
+            group = NA_character_,
+            value = c(c_2v1$auc, c_3v1$auc, pdi$pdi_mean, r2$nagelkerke),
+            lower = c(c_2v1$lower_ci, c_3v1$lower_ci, NA, NA),
+            upper = c(c_2v1$upper_ci, c_3v1$upper_ci, NA, NA))
+  }
 
-original_cal <- calculate_calibration_stats(ova_results$original_probs, individual_data$Outcome)
-ova_cal <- calculate_calibration_stats(ova_results$calibrated_probs, individual_data$Outcome)
-polcal_cal <- calculate_calibration_stats(polcal_results$calibrated_probs, individual_data$Outcome)
 
-cat("\n=== Brier Score Comparison ===\n")
-cat(sprintf("%-20s %10s %10s %10s %10s\n", "Method", "Overall", 
-            "Outcome 1", "Outcome 2", "Outcome 3"))
-cat(sprintf("%-20s %10.4f %10.4f %10.4f %10.4f\n", 
-            "Original(weights)", original_brier$overall_brier, 
-            original_brier$class_brier[1], original_brier$class_brier[2], original_brier$class_brier[3]))
-cat(sprintf("%-20s %10.4f %10.4f %10.4f %10.4f\n", 
-            "OvA Platt", ova_brier$overall_brier,
-            ova_brier$class_brier[1], ova_brier$class_brier[2], ova_brier$class_brier[3]))
-cat(sprintf("%-20s %10.4f %10.4f %10.4f %10.4f\n", 
-            "Polcal", polcal_brier$overall_brier,
-            polcal_brier$class_brier[1], polcal_brier$class_brier[2], polcal_brier$class_brier[3]))
-# Method                  Overall  Outcome 1  Outcome 2  Outcome 3
-# Original(weights)       0.1838     0.1851     0.1388     0.2276
-# OvA Platt               0.1531     0.1804     0.0811     0.1977
-# Polcal                  0.1530     0.1805     0.0810     0.1975
+### Calibration evaluation
+# Works for any probability matrix (original, Platt, Polcal)
+eval_calibration <- function(probs, outcome, cohort, weighting, method) {
+  grp <- c("Normal", "Thickening", "Plaque")
+  cal <- calculate_calibration_stats(probs, outcome)
+  brier <- calculate_brier(probs, outcome)
+  get_cal <- function(field) {
+    sapply(0:2, function(i) {
+      v <- cal[[paste0("Outcome_", i)]][[field]]
+      if (is.null(v)) NA_real_ else unname(v)
+      })
+    }
+  rbind(
+    perf_rows(cohort, weighting, method, "Slope", grp, get_cal("slope")),
+    perf_rows(cohort, weighting, method, "Intercept", grp, get_cal("intercept")),
+    perf_rows(cohort, weighting, method, "Brier", c("Overall", grp),
+              c(brier$overall_brier, brier$class_brier))
+    )
+  }
 
-cat("\n=== Calibration Parameters (Slope and Intercept) ===\n")
-outcome_names <- c("(A) Normal Group", "(B) Thickening Group", "(C) Plaque Group")
-method_names <- c("Original (Uncalibrated) ", 
-                  "Platt Scaling           ", 
-                  "Polytomous Recalibration")
 
-# Organize calibration results
-all_cal_results <- list(
-  "Original (Uncalibrated) " = original_cal,
-  "Platt Scaling           " = ova_cal,
-  "Polytomous Recalibration" = polcal_cal
-  )
+### Performance pipeline
+# One call per scenario. Recalibrated probabilities come from either
+#   recalibrate = TRUE      : cross-validated Platt + Polcal (development cohort), or
+#   calibrated_probs = list : named list of probability matrices produced elsewhere
+#                             (e.g. frozen recalibration in an external cohort)
+run_performance <- function(pred_obj, cohort, weighting, recalibrate = FALSE,
+                            calibrated_probs = NULL) {
+  stopifnot(!(recalibrate && !is.null(calibrated_probs)))
+  outcome <- pred_obj$pred$Outcome
+  long <- rbind(
+    eval_discrimination(pred_obj$pred, pred_obj$prob_matrix, cohort, weighting),
+    eval_calibration(pred_obj$prob_matrix, outcome, cohort, weighting, "Original")
+    )
+  out <- list()
+  if (recalibrate) {
+    cat("\n=== Executing OvA Platt Calibration ===\n")
+    out$ova <- cv_calibration(pred_obj$individual)
+    cat("\n=== Executing Polcal Calibration ===\n")
+    out$polcal <- polcal_cv_calibration(pred_obj$individual)
+    calibrated_probs <- list(`Platt scaling` = out$ova$calibrated_probs,
+                             `Polytomous recalibration` = out$polcal$calibrated_probs)
+    }
+  for (method in names(calibrated_probs)) {
+    long <- rbind(long, eval_calibration(calibrated_probs[[method]], outcome,
+                                         cohort, weighting, method))
+    }
+  out$long <- long
+  return(out)
+  }
 
-# Use unified formatting function
-format_calibration_results(all_cal_results, method_names, outcome_names)
-# Normal group:
-#   Original (Uncalibrated)   Slope: 1.012  Intercept: 0.410
-#   Platt Scaling             Slope: 0.996  Intercept: 0.009
-#   Polytomous Recalibration  Slope: 0.988  Intercept:-0.004
-# 
-# Thickening group:
-#   Original (Uncalibrated)   Slope: 1.041  Intercept:-1.597
-#   Platt Scaling             Slope: 0.836  Intercept:-0.380
-#   Polytomous Recalibration  Slope: 1.021  Intercept: 0.046
-# 
-# Plaque group:
-#   Original (Uncalibrated)   Slope: 1.219  Intercept: 0.936
-#   Platt Scaling             Slope: 1.027  Intercept: 0.001
-#   Polytomous Recalibration  Slope: 0.985  Intercept: 0.001
 
-cat("\n=== Cross-fold Calibration Parameters Summary ===\n")
+### Cross-fold calibration parameter summary
+print_cv_param_summary <- function(ova_results) {
+  cat("\n=== Cross-fold Calibration Parameters Summary ===\n")
 for (class_idx in 0:2) {
   class_key <- paste0("Outcome_", class_idx + 1)
 
@@ -585,11 +540,125 @@ for (class_idx in 0:2) {
       cat(sprintf("Outcome %d: No valid calibration parameters\n", class_idx + 1))
     }
   }
-# Outcome 1: Mean slope = 1.012 (SD=0.026), Mean intercept =  0.410 (SD=0.033)
-# Outcome 2: Mean slope = 1.041 (SD=0.040), Mean intercept = -1.597 (SD=0.047)
-# Outcome 3: Mean slope = 1.219 (SD=0.027), Mean intercept =  0.936 (SD=0.027)
+  }
 
 
+
+# Table formatting and export
+# ==============================================================================
+### Table layout
+# Row order and section headers shared by all performance tables
+perf_layout <- data.frame(
+  Section = c(rep("Pairwise C-statistic", 2), "Polytomous discrimination index", "Nagelkerke R2",
+              rep("Calibration slope", 3), rep("Calibration intercept", 3), rep("Brier score", 4)),
+  Metric = c("Cstat_N_vs_T", "Cstat_N_vs_P", "PDI", "NagelkerkeR2",
+             rep("Slope", 3), rep("Intercept", 3), rep("Brier", 4)),
+  Group = c(rep(NA_character_, 4), rep(c("Normal", "Thickening", "Plaque"), 2),
+            "Overall", "Normal", "Thickening", "Plaque"),
+  Label = c("Normal vs. Thickening", "Normal vs. Plaque", NA, NA,
+            rep(c("Normal group", "Thickening group", "Plaque group"), 2),
+            "Overall", "Normal group", "Thickening group", "Plaque group"),
+  stringsAsFactors = FALSE)
+
+
+### Long to wide table
+# `by` is the column that becomes table columns; filter the long data before calling
+as_perf_table <- function(long, by, levels, first_col = "Metric", title = NULL) {
+  wide <- long %>%
+    dplyr::select(Metric, Group, all_of(by), Value) %>%
+    pivot_wider(names_from = all_of(by), values_from = Value)
+  for (lv in setdiff(levels, names(wide))) wide[[lv]] <- NA_real_
+  tab <- left_join(perf_layout, wide, by = c("Metric", "Group"))
+  fmt <- function(x) ifelse(is.na(x), "-", sprintf("%.3f", x))
+  blank <- setNames(as.list(rep("", length(levels))), levels)
+  
+  rows <- lapply(unique(tab$Section), function(s) {
+    d <- tab[tab$Section == s, ]
+    vals <- as.data.frame(lapply(d[levels], fmt), check.names = FALSE, stringsAsFactors = FALSE)
+    if (all(is.na(d$Label))) {
+      # Single-row metric: values sit on the section row
+      cbind(Metric = s, vals)
+      } else {
+        rbind(data.frame(Metric = s, blank, check.names = FALSE, stringsAsFactors = FALSE),
+              cbind(Metric = d$Label, vals))
+        }
+    })
+  out <- do.call(rbind, rows)
+  if (!is.null(title)) {
+    out <- rbind(data.frame(Metric = title, blank, check.names = FALSE, stringsAsFactors = FALSE), out)
+    }
+  names(out)[1] <- first_col
+  return(out)
+  }
+
+
+### Print and save
+save_perf_table <- function(tab, file, label) {
+  cat(sprintf("\n=== %s ===\n", label))
+  print(tab, row.names = FALSE)
+  write.csv(tab, file = file, row.names = FALSE)
+  cat(sprintf("[Output Saved] Results have been automatically saved to: %s\n", file))
+  }
+
+
+
+# Execute performance evaluation
+# ==============================================================================
+### Prediction for unweighted and weighted models
+form <- as.formula(Outcome ~ Age + Smoking + Hypertension + CEA + GFR + NEU)
+pred_unw <- build_pred_data(pooled_sum_unweighted, stacked_data_og, form)
+pred_w <- build_pred_data(pooled_sum, stacked_data_og, form)
+prob_and_lp_means <- pred_w$pred
+prob_matrix <- pred_w$prob_matrix
+individual_data <- pred_w$individual
+
+cat("Sample size:", nrow(individual_data), "\n")
+Outcome_table <- table(individual_data$Outcome)
+cat("Outcome distribution:", paste(Outcome_table, collapse = ", "), "\n")
+cat("Outcome proportions:", paste(round(prop.table(Outcome_table), 3), collapse = ", "), "\n")
+
+
+### Run both scenarios
+perf_unw <- run_performance(pred_unw, "Dev", "Unweighted")
+perf_w <- run_performance(pred_w, "Dev", "Weighted", recalibrate = TRUE)
+perf_dev_long <- rbind(perf_unw$long, perf_w$long)
+write.csv(perf_dev_long, "Performance_Metrics_Long_Development.csv", row.names = FALSE)
+
+# Objects kept under the original names for plotting
+ova_results <- perf_w$ova
+polcal_results <- perf_w$polcal
+print_cv_param_summary(ova_results)
+
+
+### Export Unweighted vs. Weighted performance comparison
+tab_perf_unweighted_vs_weighted <- perf_dev_long %>%
+  filter(Method == "Original") %>%
+  as_perf_table(by = "Weighting", levels = c("Unweighted", "Weighted"), first_col = "Metrics")
+
+save_perf_table(
+  tab_perf_unweighted_vs_weighted, "Performance_Unweighted_vs_Weighted_Development.csv", 
+  "Model Performance: Unweighted vs. Weighted"
+  )
+
+
+### Export Recalibration performance comparison (Weighted Model)
+tab_perf_recalibration <- perf_dev_long %>%
+  filter(Weighting == "Weighted") %>%
+  as_perf_table(
+    by = "Method", 
+    levels = c("Original", "Platt scaling", "Polytomous recalibration"),
+    title = "Development Cohort Performance (Weighted Model)"
+    )
+
+save_perf_table(
+  tab_perf_recalibration, "Performance_Original_vs_Recalibrated_Development.csv", 
+  "Model Performance: Original vs. Recalibrated (Weighted)"
+  )
+
+
+
+# Calibration plot
+# ==============================================================================
 ### Calibration plot
 create_calibration_plot <- function(original_probs, ova_probs, polcal_probs, outcomes) {
   plot_list <- list()
@@ -879,6 +948,7 @@ create_calibration_plot <- function(original_probs, ova_probs, polcal_probs, out
     }
   return(plot_list)
   }
+
 set.seed(123)
 calibration_plots <- create_calibration_plot(
   ova_results$original_probs, 
@@ -887,18 +957,11 @@ calibration_plots <- create_calibration_plot(
   individual_data$Outcome
   )
 
-library(patchwork)
-
 valid_plots <- Filter(Negate(is.null), calibration_plots)
 
 if (length(valid_plots) == 3) {
-  # ѹ  ÿ    ͼ Ķ     ߾ 
-  trim_top <- function(p) {
-    p + theme(plot.margin = margin(t = 2, r = 12, b = 6, l = 7))
-  }
-  fig_calibration <- trim_top(valid_plots[[1]]) |
-    trim_top(valid_plots[[2]]) |
-    trim_top(valid_plots[[3]])
-  ggsave("Figure_Calibration.png", plot = fig_calibration,
-         width = 21, height = 7, units = "in", dpi = 300, bg = "white")
-}
+  fig_calibration <- (valid_plots[[1]] + theme(plot.margin = margin(t = 2, r = 12, b = 6, l = 7))) |
+    (valid_plots[[2]] + theme(plot.margin = margin(t = 2, r = 12, b = 6, l = 7))) |
+    (valid_plots[[3]] + theme(plot.margin = margin(t = 2, r = 12, b = 6, l = 7)))
+  ggsave("Figure_Calibration_Development.png", plot = fig_calibration,
+         width = 21, height = 7, units = "in", dpi = 300, bg = "white")}
