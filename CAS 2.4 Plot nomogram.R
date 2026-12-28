@@ -61,9 +61,7 @@ multi_mo_weighted <- with(multi_imp, {
   })
 
 
-### Summary of imputation dataset results
-# Methodology adapted from Gehringer et al. (2024)
-# Custom function developed to better organize multinomial model results
+### Summary of imputation dataset results (Unweighted)
 custom_pool_summary <- function(pool_obj) {
   summary_df <- summary(pool_obj)
   # Intercept and 6 variables 
@@ -75,36 +73,83 @@ custom_pool_summary <- function(pool_obj) {
   summary_df$comparison <- rep(c("Outcome2_vs_Outcome1", "Outcome3_vs_Outcome1"), each = n_vars)
   return(summary_df)
   }
-pooled_sum <- custom_pool_summary(multi_mo_weighted) %>%
+
+pooled_sum_unweighted <- custom_pool_summary(multi_mo) %>%
   mutate(
     Odds.ratio = exp(estimate),
     Confint_lower = exp(estimate - 1.96 * std.error),
-    Confint_upper = exp(estimate + 1.96 * std.error)
+    Confint_upper = exp(estimate + 1.96 * std.error),
+    p.value = p.value
+    )
+
+
+### Summary of imputation dataset results (Weighted with Robust SE)
+pooled_sum <- custom_pool_summary(multi_mo_weighted) %>%
+  mutate(
+    Odds.ratio = exp(estimate),
+    Confint_lower = NA,
+    Confint_upper = NA,
+    p.value = NA
+    )
+
+# Estimate robust standard errors via bootstrap to account for class weighting
+imputed_list <- lapply(1:5, function(i) complete(step1_result$imputed_data, action = i))
+calc_boot_se <- function(data, B = 500) {
+  # Fix random seed for reproducibility
+  set.seed(123) 
+  
+  outcome_counts <- table(data$Outcome)
+  class_weights <- sum(outcome_counts) / (length(outcome_counts) * outcome_counts)
+  boot_coefs <- replicate(B, {
+    boot_data <- data[sample(nrow(data), replace = TRUE), ]
+    boot_counts <- table(boot_data$Outcome)
+    boot_weights <- sum(boot_counts) / (length(boot_counts) * boot_counts)
+    weights <- rep(1, nrow(boot_data))
+    for(level in names(boot_weights)) {
+      weights[boot_data$Outcome == level] <- boot_weights[level]
+      }
+    fit <- multinom(Outcome ~ Age + Smoking + Hypertension + CEA + GFR + NEU, 
+                    data = boot_data, weights = weights, trace = FALSE, maxit = 1000)
+    as.vector(t(coef(fit)))
+    })
+  apply(boot_coefs, 1, sd)
+  }
+boot_se_list <- lapply(imputed_list, calc_boot_se, B = 500)
+se_matrix <- do.call(rbind, boot_se_list)
+mean_se <- colMeans(se_matrix)
+pooled_sum$std.error <- mean_se
+pooled_sum <- pooled_sum %>%
+  mutate(
+    Confint_lower = exp(estimate - 1.96 * std.error),
+    Confint_upper = exp(estimate + 1.96 * std.error),
+    p.value = 2 * (1 - pnorm(abs(estimate / std.error)))
     )
 
 
 ### Display Model Summary
-display_model_coefficients <- function(pooled_sum) {
+display_model_coefficients <- function(pooled_sum, file_prefix) {
   cat(paste(rep("=", 80), collapse = ""), "\n")
   cat("Multinomial Logistic Regression Model Coefficients\n")
   cat(paste(rep("=", 80), collapse = ""), "\n")
+  
   summary_table <- pooled_sum %>%
     mutate(
       Comparison = case_when(
-        comparison == "Outcome2_vs_Outcome1" ~ "Outcome 2 vs 1",
-        comparison == "Outcome3_vs_Outcome1" ~ "Outcome 3 vs 1",
+        comparison == "Outcome2_vs_Outcome1" ~ "Normal vs. Thickening",
+        comparison == "Outcome3_vs_Outcome1" ~ "Normal vs. Plaque",
         TRUE ~ comparison
         ),
-      Coefficient = round(estimate, 4),
-      SE = round(std.error, 4),
+      Coefficient = sprintf("%.3f", estimate),
+      SE = sprintf("%.3f", std.error),
       P_value = case_when(
         p.value < 0.001 ~ "<0.001",
-        TRUE ~ as.character(round(p.value, 3))
+        TRUE ~ sprintf("%.3f", p.value)
         ),
-      OR = round(Odds.ratio, 3),
-      CI_95 = paste0("(", round(Confint_lower, 3), "-", round(Confint_upper, 3), ")")
+      OR = sprintf("%.3f", Odds.ratio),
+      CI_95 = sprintf("(%.3f-%.3f)", Confint_lower, Confint_upper)
       ) %>%
-    select(Comparison, Variable = term, Coefficient, SE, P_value, OR, CI_95)
+    select(Comparison, Variable = term, Coefficient, SE, OR, CI_95, P_value)
+  
   for(comp in unique(summary_table$Comparison)) {
     cat("\n", comp, ":\n")
     cat(paste(rep("-", 60), collapse = ""), "\n")
@@ -112,8 +157,16 @@ display_model_coefficients <- function(pooled_sum) {
     print(comp_data %>% select(-Comparison))
     }
   cat("\nNote: OR = Odds Ratio, CI_95 = 95% Confidence Interval\n")
+  
+  # Save the current summary table to a CSV file
+  write.csv(summary_table, file = paste0(file_prefix, "_Results.csv"), row.names = FALSE)
+  cat(sprintf("\n[Output Saved] Results have been automatically saved to: %s\n",
+              paste0(file_prefix, "_Results.csv")))
   }
-display_model_coefficients(pooled_sum)
+
+# Execute and save for both unweighted and weighted models
+display_model_coefficients(pooled_sum_unweighted, "Unweighted_Model_Coefficients")
+display_model_coefficients(pooled_sum, "Weighted_RobustSE_Coefficients")
 
 
 
